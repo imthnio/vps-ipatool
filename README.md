@@ -157,9 +157,3 @@ ipatool 太旧了。苹果改了 App Store 的验证方式，ipatool 2.8.0 之�
 
 **安全吗？**
 Apple ID 密码只在登录那一刻交给 ipatool，不写进任何文件。登录凭证用随机口令加密存在 `/opt/ipa-web/home`，配置文件只有 root 能读。建议用一个 Apple ID 小号。
-
-## 赞赏支持
-
-如果这个脚本帮到了你，欢迎请我喝杯咖啡。
-
-![赞赏码](./appreciate.png)
