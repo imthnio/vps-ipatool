@@ -45,7 +45,7 @@
 #   HTTPS          加密的网址（https://），需要一个解析到 VPS 的域名
 #======================================================================
 
-VERSION=1.4.2
+VERSION=1.4.3
 # ipaweb-onekey-begin
 
 REPO=imthnio/vps-ipatool
@@ -1184,6 +1184,7 @@ import concurrent.futures
 import gzip
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import platform
@@ -1205,7 +1206,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(HERE)  # /opt/ipa-web
 TMP_ROOT = os.path.join(BASE_DIR, "tmp")
@@ -1232,6 +1233,8 @@ DEFAULTS = {
     "apple_id": "",
     "trust_proxy": False,
     "low_memory": False,
+    "share_url": "",
+    "share_key": "",
 }
 
 
@@ -1280,7 +1283,8 @@ def reload_config():
             return
         for k in ("home_dir", "country", "apple_id", "accounts", "active",
                   "retention_minutes", "max_concurrent", "password_hash", "keychain_passphrase",
-                  "auto_update_ipatool", "low_memory", "ipatool_dl_bin", "apkeep_bin"):
+                  "auto_update_ipatool", "low_memory", "ipatool_dl_bin", "apkeep_bin",
+                  "share_url", "share_key"):
             if k in new:
                 CFG[k] = new[k]
         CFG_STATE["mtime"] = m
@@ -3153,7 +3157,8 @@ def safe_filename(name, version, ext=".ipa"):
 def job_public(j):
     d = {k: j.get(k) for k in ("id", "platform", "app_id", "name", "version", "icon", "size",
                                 "account", "country", "source", "source_name", "pkg_type",
-                                "status", "error", "created", "finished", "filename")}
+                                "status", "error", "created", "finished", "filename",
+                                "push_status", "push_pct", "push_title", "push_error")}
     if j["status"] == "running":
         d["bytes"] = dir_size(j["dir"])
     elif j["status"] == "done":
@@ -3333,7 +3338,8 @@ def cleaner():
                     st = j["status"]
                     fin = j.get("finished", 0)
                     sending = j.get("sending", 0)
-                    if st == "done" and fin > 0 and now - fin > keep and not sending:
+                    pushing = j.get("push_status") == "running"
+                    if st == "done" and fin > 0 and now - fin > keep and not sending and not pushing:
                         gone = True
                         JOBS.pop(jid, None)
                     elif st in ("error", "cancelled") and fin > 0 and now - fin > 3600:
@@ -3367,6 +3373,178 @@ def account_info(force=False):
         # 只缓存「已登录」：刚在 VPS 上登录完，网页马上就能看到。
         ACCOUNT.update(t=time.time() if data["logged_in"] else 0, data=data, home=home)
         return data
+
+
+#----------------------------------------------------------------------
+# 上传到文件分享（minishare / wenjianchuanshu）。
+# 同一台 VPS 上装了 minishare（1.7.0+）时自动发现端口与 ext-key；
+# 也可以在 config.json 中手动指定 share_url 和 share_key。
+#----------------------------------------------------------------------
+def _read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def share_target():
+    url = str(CFG.get("share_url") or "").strip()
+    if url:
+        u = urllib.parse.urlparse(url)
+        if u.scheme in ("http", "https") and u.hostname:
+            port = u.port or (443 if u.scheme == "https" else 80)
+            key = re.sub(r"\s+", "", str(CFG.get("share_key") or ""))
+            if re.fullmatch(r"[0-9A-Za-z_-]{16,128}", key):
+                return {"scheme": u.scheme, "host": u.hostname, "port": int(port), "key": key}
+        return None
+    sh = sp = sd = ""
+    for svc_file in ("/etc/systemd/system/minishare.service", "/etc/init.d/minishare"):
+        txt = _read_text(svc_file)
+        if not txt:
+            continue
+        m_h = re.search(r'^\s*(?:Environment="?|export\s+)SHARE_HOST="?([^"\s]*)"?', txt, re.M)
+        m_p = re.search(r'^\s*(?:Environment="?|export\s+)SHARE_PORT="?(\d+)"?', txt, re.M)
+        m_d = re.search(r'^\s*(?:Environment="?|export\s+)SHARE_DATA="?([^"\r\n]+?)"?\s*$', txt, re.M)
+        sh = m_h.group(1) if m_h else ""
+        sp = m_p.group(1) if m_p else ""
+        sd = m_d.group(1) if m_d else ""
+        break
+    if not sp or not sd:
+        return None
+    host = "127.0.0.1" if sh in ("", "0.0.0.0") else ("::1" if sh == "::" else sh)
+    key = re.sub(r"\s+", "", _read_text(os.path.join(sd, "ext-key")))
+    if not re.fullmatch(r"[0-9A-Za-z_-]{16,128}", key):
+        return None
+    return {"scheme": "http", "host": host, "port": int(sp), "key": key}
+
+
+def share_error(code, body):
+    if not code:
+        return body or "连不上文件分享，它可能没在运行"
+    if code == 401:
+        return "文件分享的密钥对不上，请重启文件分享（minishare）后再试"
+    try:
+        j = json.loads(body or "")
+        if isinstance(j, dict) and j.get("error"):
+            return str(j["error"])
+    except ValueError:
+        pass
+    if code == 404:
+        return "文件分享版本太旧，不支持这个功能，请先更新文件分享（minishare）"
+    return "文件分享出错了（%s）" % code
+
+
+def share_request(target, method, path, file_path=None, on_progress=None):
+    timeout = 120 if file_path else 15
+    cls = http.client.HTTPSConnection if target.get("scheme") == "https" else http.client.HTTPConnection
+    conn = cls(target["host"], target["port"], timeout=timeout)
+    send_err = ""
+    try:
+        conn.putrequest(method, path)
+        conn.putheader("Authorization", "Bearer " + target["key"])
+        conn.putheader("Connection", "close")
+        if file_path is not None:
+            size = os.path.getsize(file_path)
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(size))
+        conn.endheaders()
+        if file_path is not None:
+            done = 0
+            last_t = time.time()
+            with open(file_path, "rb") as f:
+                while True:
+                    chunk = f.read(262144)
+                    if not chunk:
+                        break
+                    try:
+                        conn.send(chunk)
+                    except OSError:
+                        send_err = "上传中断，可以再试一次"
+                        break
+                    done += len(chunk)
+                    now = time.time()
+                    if on_progress and now - last_t >= 0.5:
+                        last_t = now
+                        on_progress(done, size)
+            if not send_err:
+                if done != size:
+                    return 0, "文件在上传过程中变了，请再试一次"
+                if on_progress:
+                    on_progress(done, size)
+        try:
+            resp = conn.getresponse()
+            code = resp.status
+            body = resp.read(2 * 1024 * 1024).decode("utf-8", "replace")
+            return code, body
+        except Exception as e:
+            if send_err:
+                return 0, send_err
+            return 0, "文件分享没有回应：%s" % e
+    except OSError:
+        return 0, "连不上文件分享，它可能没在运行"
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def share_list():
+    t = share_target()
+    if not t:
+        return None, "这台 VPS 上没找到文件分享（minishare 1.7.0 以上）"
+    code, body = share_request(t, "GET", "/api/ext/shares")
+    if code != 200:
+        return None, share_error(code, body)
+    try:
+        j = json.loads(body)
+        if not isinstance(j, dict) or not j.get("ok") or not isinstance(j.get("shares"), list):
+            return None, share_error(code, body)
+        return j["shares"], ""
+    except ValueError:
+        return None, "文件分享返回的数据无法解析"
+
+
+def run_push(job, sid):
+    try:
+        t = share_target()
+        if not t:
+            raise RuntimeError("这台 VPS 上没找到文件分享")
+        with JOBS_LOCK:
+            fpath = job.get("file", "")
+            fname = job.get("filename") or os.path.basename(fpath) or "app.ipa"
+        if not fpath or not os.path.isfile(fpath):
+            raise RuntimeError("文件已经不在 VPS 上了")
+
+        def on_prog(done, total):
+            pct = int(done * 100 / total) if total > 0 else 100
+            with JOBS_LOCK:
+                job["push_pct"] = min(99, max(0, pct))
+
+        q = urllib.parse.urlencode({"share": sid, "name": fname})
+        code, body = share_request(t, "POST", "/api/ext/upload?" + q, file_path=fpath, on_progress=on_prog)
+        if code != 200:
+            raise RuntimeError(share_error(code, body))
+        try:
+            j = json.loads(body)
+        except ValueError:
+            j = {}
+        if not isinstance(j, dict) or not j.get("ok"):
+            raise RuntimeError(share_error(code, body))
+        title = str(j.get("title") or "").strip()
+        with JOBS_LOCK:
+            job["push_status"] = "done"
+            job["push_pct"] = 100
+            job["push_error"] = ""
+            if title:
+                job["push_title"] = title
+        log("已上传到文件分享", job["id"], fname, "->", sid)
+    except Exception as e:
+        with JOBS_LOCK:
+            job["push_status"] = "error"
+            job["push_error"] = str(e)
+        log("上传到文件分享失败", job["id"], e)
 
 
 #----------------------------------------------------------------------
@@ -3455,6 +3633,7 @@ class Handler(BaseHTTPRequestHandler):
                     "disk_free": shutil.disk_usage(CFG["data_dir"]).free,
                     "android_sources": APK_SOURCES,
                     "has_apkeep": bool(ak and os.path.isfile(ak) and os.access(ak, os.X_OK)),
+                    "share": bool(share_target()),
                 })
             if path == "/api/search":
                 term = (q.get("q") or [""])[0]
@@ -3494,10 +3673,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api_versions(q)
             if path == "/api/version-meta":
                 return self.api_version_meta(q)
+            if path == "/api/shares":
+                shares, err = share_list()
+                if shares is None:
+                    return self.send_json({"error": err}, 502)
+                return self.send_json({"shares": shares})
             if path == "/api/jobs":
                 with JOBS_LOCK:
                     jobs = sorted(JOBS.values(), key=lambda j: -j["created"])
-                return self.send_json({"jobs": [job_public(j) for j in jobs]})
+                return self.send_json({"jobs": [job_public(j) for j in jobs], "share": bool(share_target())})
             m = re.fullmatch(r"/api/file/([0-9a-f]{16})", path)
             if m:
                 return self.send_file(m.group(1))
@@ -3552,6 +3736,32 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"job": j["id"], "existing": True})
                 job = new_android_job(pkg, src, ver, name, icon, size, cached=cached, pinned_ver=pinned_ver)
                 return self.send_json({"job": job["id"]})
+            m = re.fullmatch(r"/api/jobs/([0-9a-f]{16})/share", path)
+            if m:
+                sid = str(body.get("share", "") or "").strip()
+                title = re.sub(r"[\x00-\x1f\x7f]+", "", str(body.get("title", "") or "")).strip()[:120]
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", sid):
+                    return self.send_json({"error": "请选一个分享"}, 400)
+                if not share_target():
+                    return self.send_json({"error": "这台 VPS 上没找到文件分享（minishare 1.7.0 以上）"}, 400)
+                with JOBS_LOCK:
+                    j = JOBS.get(m.group(1))
+                    if not j:
+                        return self.send_json({"error": "没有这个任务"}, 404)
+                    if j["status"] != "done":
+                        return self.send_json({"error": "文件还没下好"}, 409)
+                    if not os.path.isfile(j.get("file", "")):
+                        return self.send_json({"error": "文件已经不在 VPS 上了"}, 404)
+                    if j.get("push_status") == "running":
+                        return self.send_json({"error": "正在上传到文件分享，请稍等"}, 409)
+                    j["push_status"] = "running"
+                    j["push_pct"] = 0
+                    j["push_share"] = sid
+                    j["push_title"] = title
+                    j["push_error"] = ""
+                log("开始上传到文件分享", j["id"], j.get("filename", ""), "->", sid)
+                threading.Thread(target=run_push, args=(j, sid), daemon=True).start()
+                return self.send_json({"ok": True})
             m = re.fullmatch(r"/api/jobs/([0-9a-f]{16})/delete", path)
             if m:
                 with JOBS_LOCK:
@@ -3562,6 +3772,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"error": "正在下载的任务删不了，等它下完"}, 409)
                     if j.get("sending", 0) > 0:
                         return self.send_json({"error": "文件正在保存到电脑，稍后再删"}, 409)
+                    if j.get("push_status") == "running":
+                        return self.send_json({"error": "文件正在上传到文件分享，稍后再删"}, 409)
                     if j["status"] == "queued":
                         j["finished"] = time.time()
                         j["status"] = "cancelled"
@@ -3827,6 +4039,7 @@ h2 { font-size: 15px; margin: 26px 0 10px; color: var(--muted); font-weight: 600
 .job + .job { border-top: 1px solid var(--line); }
 .job img { width: 40px; height: 40px; border-radius: 9px; flex: none; background: var(--bar); object-fit: cover; }
 .job .meta { flex: 1; min-width: 0; }
+.job .acts { display: flex; gap: 6px; flex: none; align-items: center; }
 .bar { height: 6px; background: var(--bar); border-radius: 9px; overflow: hidden; margin-top: 6px; }
 .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .6s; }
 .st-done { color: var(--ok); } .st-error { color: var(--err); } .st-queued { color: var(--warn); }
@@ -3850,6 +4063,8 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
   .app { flex-wrap: wrap; }
   .app .acts { width: 100%; }
   .app .acts button { flex: 1; }
+  .job { flex-wrap: wrap; }
+  .job .acts { width: 100%; justify-content: flex-end; }
 }
 </style>
 </head>
@@ -3861,11 +4076,17 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
   <div class="dlg-body" id="verBody"></div>
 </dialog>
 
+<dialog id="shareDlg">
+  <div class="dlg-head"><span id="shareTitle">上传到文件分享</span><span class="spacer"></span><button class="link" onclick="shareDlg.close()">关闭</button></div>
+  <div class="dlg-body" id="shareBody"></div>
+</dialog>
+
 <script>
 "use strict";
 const $ = (s, el = document) => el.querySelector(s);
 const root = $("#root");
 const verDlg = $("#verDlg");
+const shareDlg = $("#shareDlg");
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const mb = n => n ? (n / 1048576 >= 1024 ? (n / 1073741824).toFixed(2) + " GB" : (n / 1048576).toFixed(1) + " MB") : "";
 const FALLBACK_ICON = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#d8dde6"/><path d="M20 26h24v18a4 4 0 0 1-4 4H24a4 4 0 0 1-4-4V26zm6-6a6 6 0 0 1 12 0" fill="none" stroke="#6e6e73" stroke-width="3" stroke-linecap="round"/></svg>');
@@ -3879,6 +4100,7 @@ let mine = store.get("ipaweb.mine", {});
 let platformMode = store.get("ipaweb.platform", "ios");
 let apkSource = store.get("ipaweb.apk_source", "auto");
 let lastStatus = null;
+let hasShare = false;
 let androidResultsMap = {};
 
 async function api(path, opt = {}) {
@@ -4016,6 +4238,7 @@ async function loadStatus() {
     const s = await api("/api/status");
     const cc = (s.country || "cn").toUpperCase();
     lastStatus = s;
+    hasShare = Boolean(s.share);
     renderStatus();
     // 切区以后，旧地区的 iOS 搜索结果可能下不了，清掉。
     if (platformMode === "ios" && lastCountry && lastCountry !== cc && $("#results")) {
@@ -4139,18 +4362,21 @@ async function pollJobs() {
   pollTimer = null;
   let busy = false;
   try {
-    const {jobs} = await api("/api/jobs");
+    const res = await api("/api/jobs");
+    const jobs = res.jobs || [];
+    if (typeof res.share === "boolean") hasShare = res.share;
     const box = $("#jobs");
     if (!box) return;
     if (!jobs.length) box.innerHTML = `<div class="empty">还没有任务</div>`;
     else box.innerHTML = jobs.map(jobRow).join("");
+    box.querySelectorAll("[data-share]").forEach(b => b.onclick = () => openShareDialog(b.dataset.share, b.dataset.name));
     box.querySelectorAll("[data-save]").forEach(b => b.onclick = () => saveFile(b.dataset.save));
     box.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
       await api(`/api/jobs/${b.dataset.del}/delete`, {body: {}}).catch(e => alert(e.message));
       pollJobs();
     });
     for (const j of jobs) {
-      if (j.status === "queued" || j.status === "running") busy = true;
+      if (j.status === "queued" || j.status === "running" || j.push_status === "running") busy = true;
       if (j.status === "done" && mine[j.id] === "pending") {
         mine[j.id] = "saved"; store.set("ipaweb.mine", mine);
         saveFile(j.id);
@@ -4184,8 +4410,25 @@ function jobRow(j) {
     bar = `<div class="bar"><i style="width:${j.size ? pct : 8}%"></i></div>`;
   } else if (j.status === "done") {
     const left = Math.max(0, Math.round((j.expires * 1000 - Date.now()) / 60000));
-    line = `<span class="st-done">下好了</span> · ${mb(j.bytes)} · ${left} 分钟后从 VPS 删除`;
-    acts = `<button class="small primary" data-save="${j.id}">保存到电脑</button><button class="small" data-del="${j.id}">删除</button>`;
+    if (j.push_status === "running") {
+      const pp = j.push_pct || 0;
+      const pTitle = j.push_title ? `「${esc(j.push_title)}」` : "";
+      line = `正在上传到文件分享${pTitle}… ${pp}% · ${mb(j.bytes)}`;
+      bar = `<div class="bar"><i style="width:${Math.max(4, pp)}%"></i></div>`;
+      acts = `<button class="small" disabled>上传中…</button><button class="small primary" data-save="${j.id}">保存到电脑</button>`;
+    } else {
+      line = `<span class="st-done">下好了</span> · ${mb(j.bytes)} · ${left} 分钟后从 VPS 删除`;
+      if (j.push_status === "done") {
+        const pTitle = j.push_title ? `「${esc(j.push_title)}」` : "";
+        line += ` · <span class="st-done">已上传到文件分享${pTitle}</span>`;
+      } else if (j.push_status === "error" && j.push_error) {
+        bar = `<div class="sub st-error">上传到文件分享失败：${esc(j.push_error)}</div>`;
+      }
+      const shareBtn = hasShare
+        ? `<button class="small" data-share="${j.id}" data-name="${esc(j.filename || j.name)}">文件分享</button>`
+        : "";
+      acts = `${shareBtn}<button class="small primary" data-save="${j.id}">保存到电脑</button><button class="small" data-del="${j.id}">删除</button>`;
+    }
   } else {
     line = `<span class="st-error">${esc(j.error || "失败")}</span>`;
     acts = `<button class="small" data-del="${j.id}">移除</button>`;
@@ -4195,6 +4438,52 @@ function jobRow(j) {
     <div class="meta"><div class="name">${name}</div><div class="sub">${line}</div>${bar}</div>
     <div class="acts">${acts}</div>
   </div>`;
+}
+
+// ---------------- 上传到文件分享 ----------------
+async function openShareDialog(jid, fname) {
+  $("#shareTitle").textContent = "上传到文件分享" + (fname ? " · " + fname : "");
+  const body = $("#shareBody");
+  body.innerHTML = `<div class="empty">正在读取文件分享列表…</div>`;
+  shareDlg.showModal();
+  try {
+    const {shares} = await api("/api/shares");
+    if (!shares || !shares.length) {
+      body.innerHTML = `<div class="empty">文件分享里还没有发送分享。请先去文件分享（minishare）新建一个，再回来点。</div>`;
+      return;
+    }
+    const sMap = {};
+    shares.forEach(s => { sMap[s.id] = s; });
+    body.innerHTML = `<p class="hint" style="margin:8px 0">选择一个分享，文件会直接从 VPS 上传过去，不用先下到电脑再传。</p>` +
+      shares.map(s => {
+        const title = s.title || ("分享 " + s.id);
+        const sub = [s.files + " 个文件", s.size, s.owner].filter(Boolean).join(" · ");
+        return `
+          <div class="ver">
+            <div class="v">
+              <div><strong>${esc(title)}</strong></div>
+              <div class="sub" style="font-size:12px;color:var(--muted)">${esc(sub)}</div>
+            </div>
+            <button class="small primary" data-pick-share="${esc(s.id)}">上传到这里</button>
+          </div>`;
+      }).join("");
+    body.querySelectorAll("[data-pick-share]").forEach(b => b.onclick = async () => {
+      const s = sMap[b.dataset.pickShare];
+      body.querySelectorAll("button").forEach(x => x.disabled = true);
+      b.textContent = "正在提交…";
+      try {
+        await api(`/api/jobs/${jid}/share`, {body: {share: s.id, title: s.title || s.id}});
+        shareDlg.close();
+        pollJobs();
+      } catch (e) {
+        alert(e.message);
+        body.querySelectorAll("button").forEach(x => x.disabled = false);
+        b.textContent = "上传到这里";
+      }
+    });
+  } catch (e) {
+    body.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
 }
 
 // ---------------- 历史版本（iOS） ----------------

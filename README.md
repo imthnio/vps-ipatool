@@ -129,6 +129,7 @@ ipatool 会自动更新：网页服务运行时每天检查一次 GitHub，有�
   - 自动校验文件头（ZIP/APK 魔数），防止误下拦截网页
 - **通用**：
   - 下载进度、排队；下好后自动保存到电脑，也可以手动点「保存到电脑」（支持断点续传）
+  - **上传到文件分享**：同一台 VPS 上装了 [文件分享（minishare / wenjianchuanshu）](https://github.com/imthnio/wenjianchuanshu) 1.7.0+ 时，自动识别并在下载完成的任务上显示「文件分享」按钮，一键将 IPA / APK 直接从 VPS 传到指定分享，无需先下载到电脑再上传（也可在 `/opt/ipa-web/config.json` 中通过 `share_url` 和 `share_key` 手动指定）
   - 网页密码登录，输错 8 次锁 10 分钟
 
 ## 常见问题
