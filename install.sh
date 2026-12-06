@@ -45,7 +45,7 @@
 #   HTTPS          加密的网址（https://），需要一个解析到 VPS 的域名
 #======================================================================
 
-VERSION=1.4.1
+VERSION=1.4.2
 # ipaweb-onekey-begin
 
 REPO=imthnio/vps-ipatool
@@ -249,6 +249,12 @@ read_meminfo_kb() {
   awk -v k="$1" '$1==k {print $2; exit}' /proc/meminfo 2>/dev/null
 }
 
+read_meminfo_mb() {
+  rm_kb=$(read_meminfo_kb "$1")
+  case "$rm_kb" in ''|*[!0-9]*) rm_kb=0 ;; esac
+  printf '%s' $((rm_kb / 1024))
+}
+
 # 容器里的内存上限写在 cgroup 里，比 /proc/meminfo 准。
 cgroup_mem_mb() {
   for cgf in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
@@ -310,7 +316,7 @@ detect_os() {
     INIT=other
   fi
   KERNEL=$(uname -r)
-  MEM_MB=$(( $(read_meminfo_kb MemTotal:) / 1024 ))
+  MEM_MB=$(read_meminfo_mb MemTotal:)
   cg=$(cgroup_mem_mb 2>/dev/null || true)
   MEM_LIMIT_FROM=
   if [ -n "$cg" ] && [ "$cg" -lt "$MEM_MB" ]; then
@@ -319,7 +325,7 @@ detect_os() {
   fi
   # 测试时可以假装成小内存机器，例如 IPAWEB_MEM_MB=64 sh install.sh
   if [ -n "${IPAWEB_MEM_MB:-}" ]; then MEM_MB=$IPAWEB_MEM_MB; fi
-  SWAP_MB=$(( $(read_meminfo_kb SwapTotal:) / 1024 ))
+  SWAP_MB=$(read_meminfo_mb SwapTotal:)
   cgsw=$(cgroup_swap_mb 2>/dev/null || true)
   if [ -n "$cgsw" ] && [ "$cgsw" -lt "$SWAP_MB" ]; then
     SWAP_MB=$cgsw
@@ -495,7 +501,9 @@ public_ip() {
     if have curl; then
       got=$(curl "-$1" -fsS -m 6 "$u" 2>/dev/null | tr -d ' \r\n')
     else
+      # BusyBox wget（Alpine 默认）不支持 -4/-6 参数，不支持时自动回退无参数调用并按返回格式校验
       got=$(wget "-$1" -qO- -T 6 "$u" 2>/dev/null | tr -d ' \r\n')
+      [ -n "$got" ] || got=$(wget -qO- -T 6 "$u" 2>/dev/null | tr -d ' \r\n')
     fi
     if [ "$1" = 4 ] && is_ipv4 "$got"; then printf '%s' "$got"; return 0; fi
     if [ "$1" = 6 ] && printf '%s' "$got" | grep -qE '^[0-9a-fA-F:]+$' && printf '%s' "$got" | grep -q ':'; then
@@ -728,13 +736,28 @@ swap_probe() {
 
 # 现在还能用的内存（MB）。容器按 cgroup 的上限减去已用的算。
 mem_avail_mb() {
-  ma=$(( $(read_meminfo_kb MemAvailable:) / 1024 ))
+  ma_kb=$(read_meminfo_kb MemAvailable:)
+  case "$ma_kb" in
+    ''|*[!0-9]*)
+      # 老内核（如部分 OpenVZ）没有 MemAvailable，回退到 MemFree + Cached
+      mf_kb=$(read_meminfo_kb MemFree:); case "$mf_kb" in ''|*[!0-9]*) mf_kb=0 ;; esac
+      mc_kb=$(read_meminfo_kb Cached:);  case "$mc_kb" in ''|*[!0-9]*) mc_kb=0 ;; esac
+      ma=$(( (mf_kb + mc_kb) / 1024 ))
+      ;;
+    *) ma=$((ma_kb / 1024)) ;;
+  esac
   if [ -r /sys/fs/cgroup/memory.max ] && [ -r /sys/fs/cgroup/memory.current ]; then
-    cmax=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)
-    ccur=$(cat /sys/fs/cgroup/memory.current 2>/dev/null)
+    cmax=$(tr -d ' \r\n' < /sys/fs/cgroup/memory.max 2>/dev/null)
+    ccur=$(tr -d ' \r\n' < /sys/fs/cgroup/memory.current 2>/dev/null)
     case "$cmax$ccur" in
       *[!0-9]*|'') ;;
-      *) cfree=$(( (cmax - ccur) / 1024 / 1024 )); [ "$cfree" -lt "$ma" ] && ma=$cfree ;;
+      *)
+        if [ "${#cmax}" -le 13 ] && [ "${#ccur}" -le 13 ]; then
+          cfree=$(( (cmax - ccur) / 1024 / 1024 ))
+          [ "$cfree" -lt 0 ] && cfree=0
+          [ "$cfree" -lt "$ma" ] && ma=$cfree
+        fi
+        ;;
     esac
   fi
   printf '%s' "$ma"
@@ -858,7 +881,7 @@ auto_swap() {
   [ "${IPAWEB_SWAP_MB:-}" != 0 ] || return 0
   # zram 重启后就没了，标记过的再开一次。
   if [ -f "$ZRAM_FLAG" ] && ! grep -q '^/dev/zram0 ' /proc/swaps 2>/dev/null; then
-    zram_on "$(cat "$ZRAM_FLAG")" && SWAP_MB=$(( $(read_meminfo_kb SwapTotal:) / 1024 ))
+    zram_on "$(cat "$ZRAM_FLAG")" && SWAP_MB=$(read_meminfo_mb SwapTotal:)
   fi
   as_plan=$(swap_plan_mb)
   if [ "$as_plan" -gt 0 ]; then
@@ -872,12 +895,14 @@ auto_swap() {
 
 # 登录被系统杀掉以后：再挤一块虚拟内存出来。加上了返回 0，可以马上重试。
 grow_swap_after_oom() {
+  [ -n "${MEM_MB:-}" ] || detect_os
   [ -n "${VIRT_KIND:-}" ] || detect_virt
   swap_probe
   [ "$VIRT_KIND" != container ] || return 1
   [ "${IPAWEB_SWAP_MB:-}" != 0 ] || return 1
   DISK_MB=$(disk_free_mb /)
-  SWAP_MB=$(( $(read_meminfo_kb SwapTotal:) / 1024 ))
+  [ -n "$DISK_MB" ] || DISK_MB=0
+  SWAP_MB=$(read_meminfo_mb SwapTotal:)
   # 目标翻倍，硬盘够就再加一块；不够就试 zram。
   go_old=$SWAP_TARGET_MB
   SWAP_TARGET_MB=$((MEM_MB + SWAP_MB + 512))
@@ -894,7 +919,8 @@ remove_swap() {
   swap_files | while IFS= read -r f; do
     swapoff "$f" 2>/dev/null
     rm -f "$f"
-    sed -i "\#^$f #d" /etc/fstab 2>/dev/null
+    esc_f=$(printf '%s' "$f" | sed 's/\./\\./g')
+    sed -i "\#^$esc_f #d" /etc/fstab 2>/dev/null
   done
   if [ -f "$ZRAM_FLAG" ]; then
     swapoff /dev/zram0 2>/dev/null
@@ -1076,7 +1102,8 @@ cfg_get() {
   [ -f "$CONF" ] && have python3 || return 1
   python3 - "$CONF" "$1" <<'PY' 2>/dev/null
 import json, sys
-c = json.load(open(sys.argv[1]))
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    c = json.load(f)
 v = c.get(sys.argv[2], "")
 print(str(v).lower() if isinstance(v, bool) else v)
 PY
@@ -1088,7 +1115,8 @@ cfg_set() {
 import json, os, sys
 path = sys.argv[1]
 try:
-    c = json.load(open(path))
+    with open(path, "r", encoding="utf-8") as f:
+        c = json.load(f)
 except Exception:
     c = {}
 args = sys.argv[2:]
@@ -1099,7 +1127,7 @@ for k, v in zip(args[::2], args[1::2]):
         v = v == "true"
     c[k] = v
 tmp = path + ".tmp"
-with open(tmp, "w") as f:
+with open(tmp, "w", encoding="utf-8") as f:
     json.dump(c, f, ensure_ascii=False, indent=2)
 os.chmod(tmp, 0o600)
 os.replace(tmp, path)
@@ -1111,13 +1139,14 @@ set_web_password() {
   IPAWEB_PLAIN="$1" python3 - "$CONF" <<'PY'
 import hashlib, json, os, secrets, sys
 path = sys.argv[1]
-c = json.load(open(path))
+with open(path, "r", encoding="utf-8") as f:
+    c = json.load(f)
 salt = secrets.token_hex(16)
 it = 200000
 h = hashlib.pbkdf2_hmac("sha256", os.environ["IPAWEB_PLAIN"].encode(), bytes.fromhex(salt), it).hex()
 c["password_hash"] = "pbkdf2_sha256$%d$%s$%s" % (it, salt, h)
 tmp = path + ".tmp"
-with open(tmp, "w") as f:
+with open(tmp, "w", encoding="utf-8") as f:
     json.dump(c, f, ensure_ascii=False, indent=2)
 os.chmod(tmp, 0o600)
 os.replace(tmp, path)
@@ -1127,7 +1156,7 @@ PY
 rand_text() {
   # 只用字母数字（去掉容易看错的 0 O 1 l I），至少带一个字母，免得被当成数字存。
   while :; do
-    t=$(tr -dc 'A-HJ-NP-Za-km-z2-9' < /dev/urandom 2>/dev/null | head -c "$1")
+    t=$(LC_ALL=C tr -dc 'A-HJ-NP-Za-km-z2-9' < /dev/urandom 2>/dev/null | head -c "$1")
     case "$t" in *[A-Za-z]*) printf '%s' "$t"; return 0 ;; esac
   done
 }
@@ -1176,7 +1205,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(HERE)  # /opt/ipa-web
 TMP_ROOT = os.path.join(BASE_DIR, "tmp")
@@ -1206,13 +1235,22 @@ DEFAULTS = {
 }
 
 
+def _safe_int(val, default=0):
+    try:
+        if val is None or val == "":
+            return default
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
 def load_config():
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         cfg = json.load(f)
     for k, v in DEFAULTS.items():
         cfg.setdefault(k, v)
     for k in ("secret", "keychain_passphrase", "password_hash", "apple_id", "country"):
-        cfg[k] = str(cfg[k])
+        cfg[k] = "" if cfg.get(k) is None else str(cfg[k])
     if not cfg["secret"]:
         cfg["secret"] = secrets.token_hex(32)
     return cfg
@@ -1241,7 +1279,7 @@ def reload_config():
             log("重新读配置失败", e)
             return
         for k in ("home_dir", "country", "apple_id", "accounts", "active",
-                  "retention_minutes", "password_hash", "keychain_passphrase",
+                  "retention_minutes", "max_concurrent", "password_hash", "keychain_passphrase",
                   "auto_update_ipatool", "low_memory", "ipatool_dl_bin", "apkeep_bin"):
             if k in new:
                 CFG[k] = new[k]
@@ -1300,13 +1338,25 @@ def login_blocked(ip):
     with FAILS_LOCK:
         now = time.time()
         hits = [t for t in FAILS.get(ip, []) if now - t < FAIL_WINDOW]
-        FAILS[ip] = hits
+        if hits:
+            FAILS[ip] = hits
+        else:
+            FAILS.pop(ip, None)
         return len(hits) >= FAIL_LIMIT
 
 
 def login_failed(ip):
     with FAILS_LOCK:
-        FAILS.setdefault(ip, []).append(time.time())
+        now = time.time()
+        if len(FAILS) > 1000:
+            stale = [k for k, v in FAILS.items() if not any(now - t < FAIL_WINDOW for t in v)]
+            for k in stale:
+                FAILS.pop(k, None)
+            if len(FAILS) > 1000:
+                oldest = sorted(FAILS.items(), key=lambda kv: max(kv[1]) if kv[1] else 0)
+                for k, _ in oldest[:len(FAILS) - 500]:
+                    FAILS.pop(k, None)
+        FAILS.setdefault(ip, []).append(now)
 
 
 #----------------------------------------------------------------------
@@ -1423,6 +1473,18 @@ def download_file(url, dest, timeout=120):
         shutil.copyfileobj(r, f, 1024 * 256)
 
 
+def _safe_extract_tar(tgz_path, dest_dir):
+    dest_real = os.path.realpath(dest_dir)
+    with tarfile.open(tgz_path, "r:gz") as t:
+        for member in t.getmembers():
+            if member.issym() or member.islnk():
+                raise RuntimeError("压缩包包含不允许的链接文件: %s" % member.name)
+            target = os.path.realpath(os.path.join(dest_real, member.name))
+            if target != dest_real and not target.startswith(dest_real + os.sep):
+                raise RuntimeError("压缩包包含非法路径: %s" % member.name)
+        t.extractall(dest_dir)
+
+
 def install_ipatool_version(ver):
     """下载指定版本并换掉现在的 ipatool，成功返回 True。"""
     machine = platform.machine()
@@ -1460,8 +1522,7 @@ def install_ipatool_version(ver):
                 return False
         xtract = os.path.join(tmp, "x")
         os.makedirs(xtract)
-        with tarfile.open(tgz, "r:gz") as t:
-            t.extractall(xtract)
+        _safe_extract_tar(tgz, xtract)
         cand = None
         for root, _, files in os.walk(xtract):
             for fn in files:
@@ -1494,6 +1555,11 @@ def install_ipatool_version(ver):
                 os.replace(bak_path, bin_path)
             log("ipatool 自动更新：换上去的版本不对，已恢复旧版")
             return False
+        if os.path.exists(bak_path):
+            try:
+                os.remove(bak_path)
+            except OSError:
+                pass
         log("ipatool 已自动更新到 %s" % ver_s)
         return True
     except Exception as e:
@@ -1579,7 +1645,7 @@ def slim_app(a):
         "name": a.get("trackName", ""),
         "seller": a.get("sellerName") or a.get("artistName", ""),
         "version": a.get("version", ""),
-        "size": int(a.get("fileSizeBytes") or 0),
+        "size": _safe_int(a.get("fileSizeBytes")),
         "price": a.get("formattedPrice") or ("免费" if not a.get("price") else str(a.get("price"))),
         "free": not a.get("price"),
         "icon": a.get("artworkUrl100") or a.get("artworkUrl60", ""),
@@ -1650,6 +1716,10 @@ def apk_cache_put(token_key, info):
             stale = [k for k, v in APK_CACHE.items() if now - v["t"] > APK_CACHE_TTL]
             for k in stale:
                 APK_CACHE.pop(k, None)
+            if len(APK_CACHE) > 1000:
+                oldest = sorted(APK_CACHE.items(), key=lambda kv: kv[1]["t"])
+                for k, _ in oldest[:len(APK_CACHE) - 500]:
+                    APK_CACHE.pop(k, None)
         APK_CACHE[token_key] = {"t": now, "data": info}
 
 
@@ -1664,7 +1734,7 @@ def apk_cache_get(token_key):
         return entry["data"]
 
 
-def _http_read(url, headers=None, data=None, timeout=10):
+def _http_read(url, headers=None, data=None, timeout=10, max_bytes=8 * 1024 * 1024):
     hdrs = {"User-Agent": APK_UA_BROWSER}
     if headers:
         hdrs.update(headers)
@@ -1672,7 +1742,9 @@ def _http_read(url, headers=None, data=None, timeout=10):
         data = data.encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
+        raw = r.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise RuntimeError("响应体过大（超过 %d MB）" % (max_bytes // (1024 * 1024)))
         if raw[:2] == b"\x1f\x8b":
             try:
                 raw = gzip.decompress(raw)
@@ -1831,7 +1903,7 @@ def _apkpure_item(ai):
         "seller": ai.get("developer") or "APKPure",
         "version": ai.get("version_name") or "",
         "version_code": str(ai.get("version_code") or ""),
-        "size": int(asset.get("size") or 0),
+        "size": _safe_int(asset.get("size")),
         "icon": icon,
         "source": "apkpure",
         "pkg_type": ftype,
@@ -1883,7 +1955,7 @@ def apkpure_versions(pkg):
             "version": v.get("version_name") or str(v.get("version_code") or ""),
             "version_code": str(v.get("version_code") or ""),
             "date": str(v.get("update_date") or "")[:10],
-            "size": int(asset.get("size") or 0),
+            "size": _safe_int(asset.get("size")),
             "pkg_type": (asset.get("type") or "APK").upper(),
             "arch": arch_str,
             "source": "apkpure",
@@ -1991,7 +2063,7 @@ def uptodown_search(query, limit=12):
             "seller": it.get("author") or "Uptodown",
             "version": it.get("version") or it.get("lastVersion") or "",
             "version_code": str(it.get("versionCode") or ""),
-            "size": int(it.get("size") or 0),
+            "size": _safe_int(it.get("size")),
             "icon": it.get("iconURL") or it.get("icon") or "",
             "source": "uptodown",
             "pkg_type": "APK",
@@ -2038,7 +2110,7 @@ def uptodown_detail(pkg, app_id=""):
         "seller": inner.get("author") or "Uptodown",
         "version": inner.get("lastVersion") or str(inner.get("lastVersionCode") or ""),
         "version_code": str(inner.get("lastVersionCode") or ""),
-        "size": int(inner.get("size") or 0),
+        "size": _safe_int(inner.get("size")),
         "icon": inner.get("iconURL") or inner.get("icon") or "",
         "source": "uptodown",
         "pkg_type": "APK",
@@ -2062,7 +2134,7 @@ def uptodown_versions(pkg, app_id=""):
             "version": v.get("version") or str(v.get("versionCode") or ""),
             "version_code": str(v.get("versionCode") or ""),
             "date": str(v.get("lastUpdate") or ""),
-            "size": int(v.get("size") or 0),
+            "size": _safe_int(v.get("size")),
             "pkg_type": (v.get("fileType") or v.get("filetype") or "APK").upper(),
             "arch": "",
             "source": "uptodown",
@@ -2111,7 +2183,7 @@ def _aptoide_item(it):
         "seller": (it.get("developer") or {}).get("name") or (it.get("store") or {}).get("name") or "Aptoide",
         "version": f.get("vername") or "",
         "version_code": str(f.get("vercode") or ""),
-        "size": int(it.get("size") or f.get("filesize") or 0),
+        "size": _safe_int(it.get("size") or f.get("filesize")),
         "icon": it.get("icon") or "",
         "source": "aptoide",
         "pkg_type": "APK",
@@ -2178,8 +2250,12 @@ def _huawei_session(force=False):
         p = dict(_huawei_common(dev_id), method="client.front2", version="16.5.1", versionCode="160501301",
                  packageName="com.huawei.appmarket", zone="1", phoneType="Pixel 8 Pro",
                  firmwareVersion="16", isFirstLaunch="1", oobe="0", needServiceZone="0")
-        res = _huawei_post(host, p, timeout=8)
-        sign = res.get("sign") or ""
+        sign = ""
+        try:
+            res = _huawei_post(host, p, timeout=8)
+            sign = res.get("sign") or ""
+        except Exception:
+            sign = ""
         if not sign:
             host = _HUAWEI_HOSTS["eu"]
             res = _huawei_post(host, p, timeout=8)
@@ -2279,7 +2355,7 @@ def tencent_detail(pkg):
         line = line.strip()
         if line.startswith("window.systemData="):
             try:
-                ad = json.loads(line[len("window.systemData="):]).get("appDetail")
+                ad = json.loads(line[len("window.systemData="):].rstrip(";")).get("appDetail")
             except Exception:
                 pass
             break
@@ -2289,7 +2365,7 @@ def tencent_detail(pkg):
     if not dl_url:
         return None
     fsize = ad.get("fileSize") or {}
-    size = int(fsize.get("bytes") or 0) if isinstance(fsize, dict) else 0
+    size = _safe_int(fsize.get("bytes")) if isinstance(fsize, dict) else 0
     return {
         "package": ad.get("packageName") or pkg,
         "name": ad.get("appName") or pkg,
@@ -2475,6 +2551,7 @@ def fdroid_versions(pkg):
         vn = str(p.get("versionName") or vc)
         if not vc:
             continue
+        pkg_q = urllib.parse.quote(pkg, safe="")
         out.append({
             "version": vn,
             "version_code": vc,
@@ -2483,8 +2560,8 @@ def fdroid_versions(pkg):
             "pkg_type": "APK",
             "arch": "",
             "source": "fdroid",
-            "dl_url": "%s/%s_%s.apk" % (_FDROID_REPOS[0], pkg, vc),
-            "fallback_urls": ["%s/%s_%s.apk" % (r, pkg, vc) for r in _FDROID_REPOS[1:]],
+            "dl_url": "%s/%s_%s.apk" % (_FDROID_REPOS[0], pkg_q, vc),
+            "fallback_urls": ["%s/%s_%s.apk" % (r, pkg_q, vc) for r in _FDROID_REPOS[1:]],
             "dl_headers": {"User-Agent": "F-Droid"},
         })
     return out
@@ -2502,7 +2579,7 @@ def fdroid_detail(pkg):
         "version": top["version"],
         "version_code": top["version_code"],
         "size": 0,
-        "icon": "https://f-droid.org/repo/%s/en-US/icon.png" % pkg,
+        "icon": "https://f-droid.org/repo/%s/en-US/icon.png" % urllib.parse.quote(pkg, safe=""),
         "source": "fdroid",
         "pkg_type": "APK",
         "has_versions": True,
@@ -2531,10 +2608,15 @@ def _gh_pick_apk(assets):
 
 def github_repo_detail(repo):
     hdrs = {"User-Agent": "ipa-web/" + VERSION, "Accept": "application/vnd.github+json"}
-    rel = _http_json("https://api.github.com/repos/%s/releases/latest" % repo, headers=hdrs, timeout=8)
-    best = _gh_pick_apk(rel.get("assets"))
+    rel, best = {}, None
+    try:
+        rel = _http_json("https://api.github.com/repos/%s/releases/latest" % repo, headers=hdrs, timeout=8)
+        best = _gh_pick_apk(rel.get("assets"))
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
     if not best:
-        # 有些项目最新是 pre-release，扫一次 releases 列表
+        # 有些项目最新是 pre-release（releases/latest 会返回 404），扫一次 releases 列表
         rels = _http_json("https://api.github.com/repos/%s/releases?per_page=5" % repo, headers=hdrs, timeout=8)
         for r in rels or []:
             best = _gh_pick_apk(r.get("assets"))
@@ -2551,7 +2633,7 @@ def github_repo_detail(repo):
         "seller": "GitHub · " + owner,
         "version": (rel.get("tag_name") or "").lstrip("v"),
         "version_code": "",
-        "size": int(best.get("size") or 0),
+        "size": _safe_int(best.get("size")),
         "icon": "https://github.com/%s.png?size=128" % owner,
         "source": "github",
         "pkg_type": ext.lstrip(".").upper(),
@@ -2578,7 +2660,7 @@ def github_versions(repo):
                 "version": "%s (%s)" % (tag, aname),
                 "version_code": tag,
                 "date": date,
-                "size": int(a.get("size") or 0),
+                "size": _safe_int(a.get("size")),
                 "pkg_type": ext.lstrip(".").upper(),
                 "arch": "",
                 "source": "github",
@@ -2616,7 +2698,7 @@ def _cache_and_slim_apk(item):
         "name": item.get("name", ""),
         "seller": item.get("seller", ""),
         "version": item.get("version", ""),
-        "size": int(item.get("size") or 0),
+        "size": _safe_int(item.get("size")),
         "icon": item.get("icon", ""),
         "source": item.get("source", ""),
         "source_name": APK_SOURCE_NAMES.get(item.get("source", ""), item.get("source", "")),
@@ -2757,7 +2839,7 @@ def android_versions(pkg, source, extra=None):
             "version": v.get("version", ""),
             "version_code": v.get("version_code", ""),
             "date": v.get("date", ""),
-            "size": int(v.get("size") or 0),
+            "size": _safe_int(v.get("size")),
             "pkg_type": v.get("pkg_type", "APK"),
             "arch": v.get("arch", ""),
             "source": v.get("source", source),
@@ -2768,6 +2850,8 @@ def android_versions(pkg, source, extra=None):
 
 def _download_apk_curl(url, dest_dir, base_name, version, headers=None, expected_ext=".apk"):
     """当 Python urllib 被 Cloudflare 返回 text/html 或 403 时，尝试用系统 curl 下载。"""
+    if not re.match(r"^https?://", url or "", re.I):
+        raise RuntimeError("仅支持 HTTP/HTTPS 下载链接")
     curl_bin = shutil.which("curl")
     if not curl_bin:
         raise RuntimeError("系统未安装 curl")
@@ -2775,13 +2859,17 @@ def _download_apk_curl(url, dest_dir, base_name, version, headers=None, expected
     fname = safe_filename(base_name, version, ext=ext)
     part = os.path.join(dest_dir, fname + ".curl.part")
     final = os.path.join(dest_dir, fname)
-    cmd = [curl_bin, "-fsSL", "--connect-timeout", "15", "--max-time", "7200", "-o", part]
+    cmd = [
+        curl_bin, "-fsSL",
+        "--proto", "=http,https", "--proto-redir", "=http,https",
+        "--connect-timeout", "15", "--max-time", "7200", "-o", part,
+    ]
     hdrs = {"User-Agent": APK_UA_BROWSER}
     if headers:
         hdrs.update(headers)
     for k, v in hdrs.items():
         cmd += ["-H", "%s: %s" % (k, v)]
-    cmd.append(url)
+    cmd += ["--", url]
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=7200)
         if p.returncode != 0 or not os.path.isfile(part):
@@ -2805,14 +2893,18 @@ def _download_apk_curl(url, dest_dir, base_name, version, headers=None, expected
 
 
 def _download_apk_stream(url, dest_dir, base_name, version, headers=None, expected_ext=".apk", timeout=7200):
+    if not re.match(r"^https?://", url or "", re.I):
+        raise RuntimeError("仅支持 HTTP/HTTPS 下载链接")
     hdrs = {"User-Agent": APK_UA_BROWSER}
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs)
+    part = None
+    started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             ext = _guess_pkg_ext(r.geturl() or url, r.headers, expected_ext)
-            total = int(r.headers.get("Content-Length") or 0)
+            total = _safe_int(r.headers.get("Content-Length"))
             fname = safe_filename(base_name, version, ext=ext)
             part = os.path.join(dest_dir, fname + ".part")
             final = os.path.join(dest_dir, fname)
@@ -2820,6 +2912,8 @@ def _download_apk_stream(url, dest_dir, base_name, version, headers=None, expect
             first_chunk = b""
             with open(part, "wb") as f:
                 while True:
+                    if timeout and time.monotonic() - started > timeout:
+                        raise RuntimeError("下载超时（超过 %d 秒）" % timeout)
                     chunk = r.read(256 * 1024)
                     if not chunk:
                         break
@@ -2827,21 +2921,23 @@ def _download_apk_stream(url, dest_dir, base_name, version, headers=None, expect
                         first_chunk = chunk[:16]
                         # APK / XAPK / APKS / AAB 都是 ZIP 格式（PK\x03\x04）
                         if not first_chunk.startswith(b"PK"):
-                            f.close()
-                            os.remove(part)
                             ct = r.headers.get("Content-Type", "")
                             raise RuntimeError("返回的不是有效安装包（Content-Type: %s），可能被源站拦截" % ct)
                     f.write(chunk)
                     got += len(chunk)
             if total > 0 and got < total:
-                os.remove(part)
                 raise RuntimeError("文件下载不完整（%d / %d 字节）" % (got, total))
             if got < 4096:
-                os.remove(part)
                 raise RuntimeError("下载到的文件过小（%d 字节），不是有效安装包" % got)
             os.replace(part, final)
+            part = None
             return final, fname, got
     except Exception as e:
+        if part and os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
         msg = str(e)
         # Cloudflare 常拦截 Python urllib 的 TLS 指纹（返回 403 或 text/html），自动换 curl 再试一次
         if "text/html" in msg or "403" in msg or "Forbidden" in msg:
@@ -2863,8 +2959,11 @@ def _apkeep_fallback(pkg, dest_dir, version="", pinned_ver=False):
         [ak, "-a", app_arg, "-d", "f-droid", dest_dir],
     ]
     for cmd in attempts:
+        run_tmp = os.path.join(TMP_ROOT, "run-apkeep-" + secrets.token_hex(6))
+        os.makedirs(run_tmp, exist_ok=True)
+        env = dict(os.environ, TMPDIR=run_tmp)
         try:
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800, env=env)
             out = (p.stdout or b"").decode("utf-8", "replace").strip()
             if out:
                 log("apkeep 输出", app_arg, out[-300:])
@@ -2878,6 +2977,8 @@ def _apkeep_fallback(pkg, dest_dir, version="", pinned_ver=False):
                                     return full, fn, os.path.getsize(full)
         except Exception as e:
             log("apkeep 执行异常", app_arg, e)
+        finally:
+            shutil.rmtree(run_tmp, ignore_errors=True)
     return None
 
 
@@ -3041,7 +3142,7 @@ def dir_size(path):
 
 def safe_filename(name, version, ext=".ipa"):
     base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip(" .") or "app"
-    ver = re.sub(r"[^0-9A-Za-z._-]+", "_", version or "")
+    ver = re.sub(r"[^0-9A-Za-z._-]+", "_", version or "").strip("._-")[:60]
     if not ext.startswith("."):
         ext = "." + ext
     if base.lower().endswith(ext.lower()):
@@ -3076,19 +3177,22 @@ def run_job(job):
             log("开始下载安卓", job["app_id"], job["name"], job.get("source"), job.get("version") or "最新版")
             try:
                 fpath, fname, fsize = download_android_job(job)
-                job["file"] = fpath
-                job["filename"] = fname
-                job["file_size"] = fsize
-                job["source_name"] = APK_SOURCE_NAMES.get(job.get("source", ""), job.get("source", ""))
-                job["pkg_type"] = os.path.splitext(fname)[1].lstrip(".").upper() or "APK"
-                job["status"] = "done"
+                with JOBS_LOCK:
+                    job["file"] = fpath
+                    job["filename"] = fname
+                    job["file_size"] = fsize
+                    job["source_name"] = APK_SOURCE_NAMES.get(job.get("source", ""), job.get("source", ""))
+                    job["pkg_type"] = os.path.splitext(fname)[1].lstrip(".").upper() or "APK"
+                    job["finished"] = time.time()
+                    job["status"] = "done"
                 log("安卓下载完成", job["app_id"], fname, fsize, "字节")
             except Exception as e:
-                job["status"] = "error"
-                job["error"] = str(e)
+                with JOBS_LOCK:
+                    job["finished"] = time.time()
+                    job["status"] = "error"
+                    job["error"] = str(e)
                 log("安卓下载失败", job["app_id"], job["name"], e)
                 shutil.rmtree(job["dir"], ignore_errors=True)
-            job["finished"] = time.time()
             return
 
         log("开始下载", job["app_id"], job["name"], job.get("ext_ver") or "最新版")
@@ -3118,16 +3222,21 @@ def run_job(job):
                         if n.endswith(".ipa"):
                             ipa = os.path.join(root, n)
         if ipa:
-            job["file"] = ipa
-            job["file_size"] = os.path.getsize(ipa)
-            job["status"] = "done"
-            log("下载完成", job["app_id"], job["name"], job["file_size"], "字节")
+            fsize = os.path.getsize(ipa)
+            with JOBS_LOCK:
+                job["file"] = ipa
+                job["file_size"] = fsize
+                job["finished"] = time.time()
+                job["status"] = "done"
+            log("下载完成", job["app_id"], job["name"], fsize, "字节")
         else:
-            job["status"] = "error"
-            job["error"] = explain_error(out, rc)
+            err_msg = explain_error(out, rc)
+            with JOBS_LOCK:
+                job["finished"] = time.time()
+                job["status"] = "error"
+                job["error"] = err_msg
             log("下载失败", job["app_id"], job["name"], "rc=%s" % rc, (out or "").strip()[-500:])
             shutil.rmtree(job["dir"], ignore_errors=True)
-        job["finished"] = time.time()
 
 
 def new_job(app_id, ext_ver=""):
@@ -3175,7 +3284,7 @@ def new_android_job(pkg, source="", version="", name="", icon="", size=0, cached
     version = version or cached.get("version") or ""
     name = name or cached.get("name") or pkg
     icon = icon or cached.get("icon") or ""
-    size = int(size or cached.get("size") or 0)
+    size = _safe_int(size or cached.get("size"))
     pkg_type = (cached.get("pkg_type") or "APK").upper()
     jid = secrets.token_hex(8)
     job = {
@@ -3213,21 +3322,28 @@ def cleaner():
     """每分钟扫一遍：过了保留时间的 ipa 删掉，出错的任务一小时后从列表里拿掉。"""
     while True:
         time.sleep(60)
-        now = time.time()
-        keep = CFG["retention_minutes"] * 60
-        with JOBS_LOCK:
-            items = list(JOBS.items())
-        for jid, j in items:
-            gone = False
-            if j["status"] == "done" and now - j["finished"] > keep and not j.get("sending"):
-                gone = True
-            elif j["status"] in ("error", "cancelled") and now - j["finished"] > 3600:
-                gone = True
-            if gone:
-                shutil.rmtree(j["dir"], ignore_errors=True)
+        try:
+            now = time.time()
+            keep = _safe_int(CFG.get("retention_minutes"), 60) * 60
+            with JOBS_LOCK:
+                items = list(JOBS.items())
+            for jid, j in items:
+                gone = False
                 with JOBS_LOCK:
-                    JOBS.pop(jid, None)
-        maybe_update_ipatool(now)
+                    st = j["status"]
+                    fin = j.get("finished", 0)
+                    sending = j.get("sending", 0)
+                    if st == "done" and fin > 0 and now - fin > keep and not sending:
+                        gone = True
+                        JOBS.pop(jid, None)
+                    elif st in ("error", "cancelled") and fin > 0 and now - fin > 3600:
+                        gone = True
+                        JOBS.pop(jid, None)
+                if gone:
+                    shutil.rmtree(j["dir"], ignore_errors=True)
+            maybe_update_ipatool(now)
+        except Exception as e:
+            log("后台清理线程异常", e)
 
 
 #----------------------------------------------------------------------
@@ -3263,6 +3379,7 @@ COOKIE = "ipaweb"
 class Handler(BaseHTTPRequestHandler):
     server_version = "ipa-web/" + VERSION
     protocol_version = "HTTP/1.1"
+    timeout = 60
 
     def log_message(self, fmt, *args):
         pass
@@ -3298,7 +3415,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        n = _safe_int(self.headers.get("Content-Length"))
         if n <= 0 or n > 65536:
             return {}
         try:
@@ -3422,7 +3539,7 @@ class Handler(BaseHTTPRequestHandler):
                 ver = str(body.get("version", "") or (cached or {}).get("version", "")).strip()
                 name = str(body.get("name", "") or (cached or {}).get("name", "") or pkg).strip()
                 icon = str(body.get("icon", "") or (cached or {}).get("icon", "")).strip()
-                size = int(body.get("size") or (cached or {}).get("size") or 0)
+                size = _safe_int(body.get("size") or (cached or {}).get("size"))
                 pinned_ver = bool(body.get("pinned_ver"))
                 if not pkg:
                     return self.send_json({"error": "缺少安卓包名或下载信息（搜索结果已过期请重搜）"}, 400)
@@ -3439,16 +3556,18 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 with JOBS_LOCK:
                     j = JOBS.get(m.group(1))
-                if not j:
-                    return self.send_json({"ok": True})
-                if j["status"] == "running":
-                    return self.send_json({"error": "正在下载的任务删不了，等它下完"}, 409)
-                if j["status"] == "queued":
-                    j["status"] = "cancelled"
-                    j["finished"] = time.time()
-                shutil.rmtree(j["dir"], ignore_errors=True)
-                with JOBS_LOCK:
+                    if not j:
+                        return self.send_json({"ok": True})
+                    if j["status"] == "running":
+                        return self.send_json({"error": "正在下载的任务删不了，等它下完"}, 409)
+                    if j.get("sending", 0) > 0:
+                        return self.send_json({"error": "文件正在保存到电脑，稍后再删"}, 409)
+                    if j["status"] == "queued":
+                        j["finished"] = time.time()
+                        j["status"] = "cancelled"
                     JOBS.pop(j["id"], None)
+                    jdir = j["dir"]
+                shutil.rmtree(jdir, ignore_errors=True)
                 return self.send_json({"ok": True})
             self.send_json({"error": "not found"}, 404)
         except (BrokenPipeError, ConnectionResetError):
@@ -3476,7 +3595,9 @@ class Handler(BaseHTTPRequestHandler):
             login_failed(ip)
             time.sleep(1)
             return self.send_json({"error": "密码不对"}, 403)
-        secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+        is_https = (CFG["trust_proxy"] and self.client_address[0] in ("127.0.0.1", "::1")
+                    and self.headers.get("X-Forwarded-Proto") == "https")
+        secure = "; Secure" if is_https else ""
         cookie = "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict%s" % (
             COOKIE, make_session(), SESSION_DAYS * 86400, secure)
         self.send_json({"ok": True}, extra=[("Set-Cookie", cookie)])
@@ -3516,42 +3637,45 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "请先登录"}, 401)
         with JOBS_LOCK:
             j = JOBS.get(jid)
-        if not j or j["status"] != "done" or not os.path.isfile(j.get("file", "")):
-            return self.send_json({"error": "文件不在了（可能过了保留时间），重新下载一次"}, 404)
-        size = os.path.getsize(j["file"])
-        # 支持断点续传：网断了浏览器能接着下。
-        start, end = 0, size - 1
-        rng = self.headers.get("Range", "")
-        m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
-        partial = False
-        if m and (m.group(1) or m.group(2)):
-            if m.group(1):
-                start = int(m.group(1))
-                if m.group(2):
-                    end = min(int(m.group(2)), size - 1)
-            else:
-                start = max(0, size - int(m.group(2)))
-            if start > end:
-                self.send_response(416)
-                self.send_header("Content-Range", "bytes */%d" % size)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            partial = True
-        name = j["filename"]
-        ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name) or "app.ipa"
-        self.send_response(206 if partial else 200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Disposition", "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (
-            ascii_name, urllib.parse.quote(name)))
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(end - start + 1))
-        if partial:
-            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
-        self.end_headers()
-        j["sending"] = j.get("sending", 0) + 1
+            if not j or j["status"] != "done" or not os.path.isfile(j.get("file", "")):
+                return self.send_json({"error": "文件不在了（可能过了保留时间），重新下载一次"}, 404)
+            j["sending"] = j.get("sending", 0) + 1
+            fpath = j["file"]
+            name = j["filename"]
         try:
-            with open(j["file"], "rb") as f:
+            size = os.path.getsize(fpath)
+            if size <= 0:
+                return self.send_json({"error": "文件为空，请重新下载"}, 404)
+            # 支持断点续传：网断了浏览器能接着下。
+            start, end = 0, size - 1
+            rng = self.headers.get("Range", "")
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+            partial = False
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    if m.group(2):
+                        end = min(int(m.group(2)), size - 1)
+                else:
+                    start = max(0, size - int(m.group(2)))
+                if start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", "bytes */%d" % size)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                partial = True
+            ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name) or "app.ipa"
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (
+                ascii_name, urllib.parse.quote(name)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            if partial:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            self.end_headers()
+            with open(fpath, "rb") as f:
                 f.seek(start)
                 left = end - start + 1
                 while left > 0:
@@ -3561,7 +3685,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                     left -= len(chunk)
         finally:
-            j["sending"] -= 1
+            with JOBS_LOCK:
+                j["sending"] = max(0, j.get("sending", 1) - 1)
 
 
 class Server(ThreadingMixIn, HTTPServer):
@@ -3894,7 +4019,7 @@ async function loadStatus() {
     renderStatus();
     // 切区以后，旧地区的 iOS 搜索结果可能下不了，清掉。
     if (platformMode === "ios" && lastCountry && lastCountry !== cc && $("#results")) {
-      $("#results").innerHTML = `<div class="card empty">已切到 ${cc} 区，重新搜索一下</div>`;
+      $("#results").innerHTML = `<div class="card empty">已切到 ${esc(cc)} 区，重新搜索一下</div>`;
     }
     lastCountry = cc;
   } catch (e) {}
@@ -3920,7 +4045,7 @@ async function doSearch() {
         const metaLine = [a.version ? "v" + a.version : "", mb(a.size), a.source_name || a.source].filter(Boolean).join(" · ");
         return `
           <div class="card app">
-            <img src="${esc(a.icon || FALLBACK_ICON)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.src='${FALLBACK_ICON}'">
+            <img src="${esc(a.icon || FALLBACK_ICON)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='${FALLBACK_ICON}'">
             <div class="meta">
               <div class="name" title="${esc(a.name)}">${esc(a.name)}<span class="badge ${bcls}">${esc(pt)}</span></div>
               <div class="sub">${esc(a.seller)} · ${esc(a.package)}</div>
@@ -3946,7 +4071,7 @@ async function doSearch() {
     if (!results.length) { box.innerHTML = `<div class="card empty">没搜到。换个关键词，或者直接粘贴 App Store 链接试试。</div>`; return; }
     box.innerHTML = results.map(a => `
       <div class="card app">
-        <img src="${esc(a.icon || FALLBACK_ICON)}" alt="" loading="lazy" referrerpolicy="no-referrer">
+        <img src="${esc(a.icon || FALLBACK_ICON)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='${FALLBACK_ICON}'">
         <div class="meta">
           <div class="name" title="${esc(a.name)}">${esc(a.name)}<span class="badge ios">IPA</span></div>
           <div class="sub">${esc(a.seller)} · ${esc(a.bundle)}</div>
@@ -4010,7 +4135,8 @@ function saveFile(id) {
 }
 
 async function pollJobs() {
-  stopPoll();
+  clearTimeout(pollTimer);
+  pollTimer = null;
   let busy = false;
   try {
     const {jobs} = await api("/api/jobs");
@@ -4065,7 +4191,7 @@ function jobRow(j) {
     acts = `<button class="small" data-del="${j.id}">移除</button>`;
   }
   return `<div class="job">
-    <img src="${esc(j.icon || FALLBACK_ICON)}" alt="" referrerpolicy="no-referrer" onerror="this.src='${FALLBACK_ICON}'">
+    <img src="${esc(j.icon || FALLBACK_ICON)}" alt="" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='${FALLBACK_ICON}'">
     <div class="meta"><div class="name">${name}</div><div class="sub">${line}</div>${bar}</div>
     <div class="acts">${acts}</div>
   </div>`;
@@ -4371,7 +4497,7 @@ install_caddy() {
     tar -xzf "$tgz" -C "$BASE/tmp/c" caddy || die "解压 Caddy 失败"
     mv -f "$BASE/tmp/c/caddy" "$BASE/bin/caddy"
     chmod 755 "$BASE/bin/caddy"
-    rm -rf "$BASE/tmp"
+    rm -rf "$BASE/tmp/c" "$tgz"
     "$BASE/bin/caddy" version >/dev/null 2>&1 || die "Caddy 跑不起来"
     say_ok "Caddy $ver 装好了"
   fi
@@ -4426,7 +4552,8 @@ acct_py() {
   python3 - "$CONF" "$@" <<'IPAWEB_ACCT_PY'
 import json, os, sys
 path, cmd, args = sys.argv[1], sys.argv[2], sys.argv[3:]
-c = json.load(open(path))
+with open(path, "r", encoding="utf-8") as f:
+    c = json.load(f)
 accts = c.get("accounts") or []
 
 
@@ -4505,7 +4632,7 @@ IPAWEB_ACCT_PY
 }
 
 new_acct_id() {
-  printf 'a%s' "$(tr -dc 'a-z0-9' < /dev/urandom 2>/dev/null | head -c 6)"
+  printf 'a%s' "$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom 2>/dev/null | head -c 6)"
 }
 
 acct_migrate() {
@@ -4581,7 +4708,7 @@ apple_login() {
   fi
   if low_mem; then
     drop_page_cache
-    say_info "现在能用的内存 $(mem_avail_mb)MB + 虚拟内存 $(( $(read_meminfo_kb SwapFree:) / 1024 ))MB"
+    say_info "现在能用的内存 $(mem_avail_mb)MB + 虚拟内存 $(read_meminfo_mb SwapFree:)MB"
   fi
   ensure_ipatool_min_version
   apple_login_loop "$2"
@@ -5175,8 +5302,10 @@ do_reset_password() {
   must_installed
   ask "新的网页密码（至少 6 位）" "$(rand_text 12)"
   [ ${#ANSWER} -ge 6 ] || die "至少 6 位"
+  lock_take
   set_web_password "$ANSWER"
   restart_all >/dev/null
+  lock_release
   say_ok "网页密码改好了：$ANSWER（已登录的浏览器需要重新输入）"
 }
 
@@ -5229,9 +5358,9 @@ ask_questions_settings() {
         if [ -n "$act" ]; then acct_py set "$act" country "$c"; else cfg_set country "$c"; fi
         ;;
       3)
-        ask "保留多少分钟" "$(cfg_get retention_minutes)"
+        ask "保留多少分钟（5-10080）" "$(cfg_get retention_minutes)"
         case "$ANSWER" in ''|*[!0-9]*) say_warn "请输入数字"; continue ;; esac
-        [ "$ANSWER" -ge 5 ] || { say_warn "至少 5 分钟"; continue; }
+        [ "$ANSWER" -ge 5 ] && [ "$ANSWER" -le 10080 ] || { say_warn "5 到 10080 之间（最多一周）"; continue; }
         cfg_set retention_minutes "$ANSWER"
         ;;
       4)
@@ -5254,6 +5383,9 @@ do_login() {
   acct_migrate
   act=$(cfg_get active)
   if [ -n "$act" ]; then acct_relogin "$act"; else acct_add; fi
+  rc_dl=$?
+  lock_release
+  return $rc_dl
 }
 
 # ipa-web --swap：看看机器，按配置自动把虚拟内存开够。
@@ -5317,9 +5449,17 @@ do_upgrade() {
   say_step "检查新版本"
   new=$BASE/install.sh.new
   ok=
-  for u in "https://raw.githubusercontent.com/$REPO/main/install.sh" "https://cdn.jsdelivr.net/gh/$REPO@main/install.sh"; do
+  raw_url="https://raw.githubusercontent.com/$REPO/main/install.sh"
+  for u in "$raw_url" "https://cdn.jsdelivr.net/gh/$REPO@main/install.sh"; do
     if fetch_file "$u" "$new" && script_ok "$new"; then ok=1; break; fi
   done
+  if [ -z "$ok" ]; then
+    for px in $GH_PROXIES; do
+      [ -n "$px" ] || continue
+      case "$px" in */) ;; *) px="$px/" ;; esac
+      if fetch_file "$px$raw_url" "$new" && script_ok "$new"; then ok=1; break; fi
+    done
+  fi
   [ -n "$ok" ] || { rm -f "$new"; die "下载新版脚本失败，检查网络"; }
   nv=$(sed -n 's/^VERSION=//p' "$new" | head -n 1)
   if [ -n "$nv" ] && version_newer "$nv" "$VERSION"; then
@@ -5409,7 +5549,7 @@ case "${1:-}" in
   --log) do_log "${2:-60}" ;;
   --restart) need_root; do_restart ;;
   --upgrade) need_root; do_upgrade ;;
-  --update-ipatool) need_root; lock_take; detect_os; install_ipatool ;;
+  --update-ipatool) need_root; lock_take; detect_os; install_ipatool; [ -x "$BASE/bin/apkeep" ] && cfg_set apkeep_bin "$BASE/bin/apkeep"; lock_release ;;
   --apply-update) need_root; apply_update ;;
   --uninstall) need_root; do_uninstall ;;
   --reinstall) fresh_install ;;
