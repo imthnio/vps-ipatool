@@ -45,7 +45,7 @@
 #   HTTPS          加密的网址（https://），需要一个解析到 VPS 的域名
 #======================================================================
 
-VERSION=1.4.3
+VERSION=1.4.4
 # ipaweb-onekey-begin
 
 REPO=imthnio/vps-ipatool
@@ -1185,6 +1185,7 @@ import gzip
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import os
 import platform
@@ -1206,7 +1207,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(HERE)  # /opt/ipa-web
 TMP_ROOT = os.path.join(BASE_DIR, "tmp")
@@ -1920,9 +1921,15 @@ def _apkpure_item(ai):
 def apkpure_search(query, limit=12):
     qs = urllib.parse.urlencode({"hl": "en-US", "key": query, "page": "1", "search_type": "active_search"})
     data = _http_json("%s/search_query_new?%s" % (_APKPURE_BASE, qs), headers=_apkpure_headers(), timeout=8)
+    if not isinstance(data, dict):
+        return []
     out, seen = [], set()
     for sec in (data.get("data") or {}).get("data") or []:
+        if not isinstance(sec, dict):
+            continue
         for it in sec.get("data") or []:
+            if not isinstance(it, dict):
+                continue
             ai = it.get("app_info") or {}
             pkg = ai.get("package_name") or ""
             if not pkg or pkg in seen:
@@ -1939,6 +1946,8 @@ def apkpure_search(query, limit=12):
 def apkpure_detail(pkg):
     body = json.dumps({"package_name": pkg, "hl": "en-US"})
     data = _http_json("%s/get_app_detail" % _APKPURE_BASE, headers=_apkpure_headers(body), data=body, timeout=8)
+    if not isinstance(data, dict):
+        return None
     detail = data.get("app_detail")
     return _apkpure_item(detail) if isinstance(detail, dict) else None
 
@@ -1946,8 +1955,12 @@ def apkpure_detail(pkg):
 def apkpure_versions(pkg):
     qs = urllib.parse.urlencode({"package_name": pkg, "hl": "en-US"})
     data = _http_json("%s/get_app_his_version?%s" % (_APKPURE_BASE, qs), headers=_apkpure_headers(), timeout=10)
+    if not isinstance(data, dict):
+        return []
     out = []
     for v in data.get("version_list") or []:
+        if not isinstance(v, dict):
+            continue
         asset = v.get("asset") or {}
         urls = asset.get("urls") or ([asset.get("url")] if asset.get("url") else [])
         dl_url = urls[0] if urls else ""
@@ -2393,7 +2406,10 @@ def tencent_search(query, limit=12):
     m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', body, re.S)
     if not m:
         return []
-    data = json.loads(m.group(1))
+    try:
+        data = json.loads(m.group(1))
+    except ValueError:
+        return []
     out, seen = [], set()
 
     def walk(obj):
@@ -2680,15 +2696,20 @@ def github_search(query, limit=6):
     data = _http_json("https://api.github.com/search/repositories?" + q, headers=hdrs, timeout=8)
     repos = [it.get("full_name") for it in (data.get("items") or []) if it.get("full_name")]
     out = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [ex.submit(github_repo_detail, r) for r in repos[:limit]]
-        for fut in futs:
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    futs = [ex.submit(github_repo_detail, r) for r in repos[:limit]]
+    try:
+        for fut in concurrent.futures.as_completed(futs, timeout=8):
             try:
-                it = fut.result(timeout=8)
+                it = fut.result()
                 if it:
                     out.append(it)
             except Exception:
                 pass
+    except concurrent.futures.TimeoutError:
+        pass
+    finally:
+        ex.shutdown(wait=False)
     return out
 
 
@@ -2852,10 +2873,32 @@ def android_versions(pkg, source, extra=None):
     return out
 
 
+def _check_public_url(url):
+    """校验下载链接仅使用公网 HTTP/HTTPS 地址，防止 SSRF 访问本机或内网服务。"""
+    u = urllib.parse.urlparse(url or "")
+    if u.scheme.lower() not in ("http", "https") or not u.hostname:
+        raise RuntimeError("仅支持 HTTP/HTTPS 下载链接")
+    host = u.hostname.strip().lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        raise RuntimeError("不允许访问本机或内网地址")
+    try:
+        infos = socket.getaddrinfo(host, u.port or (443 if u.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise RuntimeError("域名解析失败：%s" % e)
+    for _, _, _, _, sockaddr in infos:
+        ip_str = sockaddr[0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+            raise RuntimeError("不允许下载内网或保留地址（%s）" % ip_str)
+
+
 def _download_apk_curl(url, dest_dir, base_name, version, headers=None, expected_ext=".apk"):
     """当 Python urllib 被 Cloudflare 返回 text/html 或 403 时，尝试用系统 curl 下载。"""
-    if not re.match(r"^https?://", url or "", re.I):
-        raise RuntimeError("仅支持 HTTP/HTTPS 下载链接")
+    _check_public_url(url)
     curl_bin = shutil.which("curl")
     if not curl_bin:
         raise RuntimeError("系统未安装 curl")
@@ -2897,8 +2940,7 @@ def _download_apk_curl(url, dest_dir, base_name, version, headers=None, expected
 
 
 def _download_apk_stream(url, dest_dir, base_name, version, headers=None, expected_ext=".apk", timeout=7200):
-    if not re.match(r"^https?://", url or "", re.I):
-        raise RuntimeError("仅支持 HTTP/HTTPS 下载链接")
+    _check_public_url(url)
     hdrs = {"User-Agent": APK_UA_BROWSER}
     if headers:
         hdrs.update(headers)
@@ -2907,7 +2949,10 @@ def _download_apk_stream(url, dest_dir, base_name, version, headers=None, expect
     started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
-            ext = _guess_pkg_ext(r.geturl() or url, r.headers, expected_ext)
+            final_url = r.geturl() or url
+            if final_url != url:
+                _check_public_url(final_url)
+            ext = _guess_pkg_ext(final_url, r.headers, expected_ext)
             total = _safe_int(r.headers.get("Content-Length"))
             fname = safe_filename(base_name, version, ext=ext)
             part = os.path.join(dest_dir, fname + ".part")
@@ -3041,7 +3086,8 @@ def download_android_job(job):
             u, hdrs, ext_hint, rver = uptodown_resolve_download(pkg, cached.get("extra"), ver if pinned_ver else "")
             if rver and not ver:
                 ver = rver
-                job["version"] = rver
+                with JOBS_LOCK:
+                    job["version"] = rver
             res = try_urls([u], hdrs, ext_hint, "Uptodown")
             if res:
                 return res
@@ -3074,9 +3120,10 @@ def download_android_job(job):
                 u, hdrs, ext_hint, rver = uptodown_resolve_download(pkg)
                 res = try_urls([u], hdrs, ext_hint, "Uptodown")
                 if res:
-                    job["source"] = "uptodown"
-                    if rver:
-                        job["version"] = rver
+                    with JOBS_LOCK:
+                        job["source"] = "uptodown"
+                        if rver:
+                            job["version"] = rver
                     return res
             except Exception as e:
                 errors.append("Uptodown: %s" % e)
@@ -3097,9 +3144,10 @@ def download_android_job(job):
                     ext_hint = "." + (d.get("pkg_type") or "apk").lower()
                     res = try_urls(urls, d.get("dl_headers"), ext_hint, APK_SOURCE_NAMES.get(fb_id, fb_id))
                     if res:
-                        job["source"] = fb_id
-                        if d.get("version"):
-                            job["version"] = d["version"]
+                        with JOBS_LOCK:
+                            job["source"] = fb_id
+                            if d.get("version"):
+                                job["version"] = d["version"]
                         return res
             except Exception as e:
                 errors.append("%s: %s" % (APK_SOURCE_NAMES.get(fb_id, fb_id), e))
@@ -3110,7 +3158,8 @@ def download_android_job(job):
                 if cms_url:
                     res = try_urls([cms_url], {"User-Agent": APK_UA_DALVIK}, cms_ext or ".apk", "APKPure CMS")
                     if res:
-                        job["source"] = "apkpure"
+                        with JOBS_LOCK:
+                            job["source"] = "apkpure"
                         return res
             except Exception as e:
                 errors.append("APKPure CMS: %s" % e)
@@ -3119,7 +3168,8 @@ def download_android_job(job):
     if _is_pkg_name(pkg):
         res = _apkeep_fallback(pkg, job["dir"], ver, pinned_ver=pinned_ver)
         if res:
-            job["source"] = "apkeep"
+            with JOBS_LOCK:
+                job["source"] = "apkeep"
             return res
 
     raise RuntimeError("所有可用安卓源都下载失败：" + ("；".join(errors[-4:]) if errors else "未找到安装包"))
@@ -3155,29 +3205,37 @@ def safe_filename(name, version, ext=".ipa"):
 
 
 def job_public(j):
-    d = {k: j.get(k) for k in ("id", "platform", "app_id", "name", "version", "icon", "size",
-                                "account", "country", "source", "source_name", "pkg_type",
-                                "status", "error", "created", "finished", "filename",
-                                "push_status", "push_pct", "push_title", "push_error")}
-    if j["status"] == "running":
-        d["bytes"] = dir_size(j["dir"])
-    elif j["status"] == "done":
-        d["bytes"] = j.get("file_size", 0)
-        d["expires"] = j["finished"] + CFG["retention_minutes"] * 60
+    with JOBS_LOCK:
+        d = {k: j.get(k) for k in ("id", "platform", "app_id", "name", "version", "icon", "size",
+                                    "account", "country", "source", "source_name", "pkg_type",
+                                    "status", "error", "created", "finished", "filename",
+                                    "push_status", "push_pct", "push_title", "push_error")}
+        st = j["status"]
+        jdir = j["dir"]
+        fsize = j.get("file_size", 0)
+        fin = j.get("finished", 0)
+        created = j["created"]
+        d["queue_pos"] = sum(1 for o in JOBS.values()
+                             if o["status"] == "queued" and o["created"] < created) + 1
+    if st == "running":
+        d["bytes"] = dir_size(jdir)
+    elif st == "done":
+        d["bytes"] = fsize
+        d["expires"] = fin + CFG["retention_minutes"] * 60
     else:
         d["bytes"] = 0
-    with JOBS_LOCK:
-        d["queue_pos"] = sum(1 for o in JOBS.values()
-                             if o["status"] == "queued" and o["created"] < j["created"]) + 1
     return d
 
 
 def run_job(job):
     with SLOTS:
-        if job["status"] == "cancelled":
-            return
-        job["status"] = "running"
-        job["started"] = time.time()
+        with JOBS_LOCK:
+            if job["status"] == "cancelled":
+                return
+            job["status"] = "running"
+            job["started"] = time.time()
+            jdir = job["dir"]
+        os.makedirs(jdir, exist_ok=True)
         if job.get("platform") == "android":
             log("开始下载安卓", job["app_id"], job["name"], job.get("source"), job.get("version") or "最新版")
             try:
@@ -3388,8 +3446,24 @@ def _read_text(path):
         return ""
 
 
+_SHARE_CACHE = {"t": 0, "val": None, "cfg_key": None}
+_SHARE_CACHE_LOCK = threading.Lock()
+
+
 def share_target():
     url = str(CFG.get("share_url") or "").strip()
+    cfg_key = (url, str(CFG.get("share_key") or "").strip())
+    now = time.time()
+    with _SHARE_CACHE_LOCK:
+        if _SHARE_CACHE["cfg_key"] == cfg_key and now - _SHARE_CACHE["t"] < 15:
+            return _SHARE_CACHE["val"]
+    res = _discover_share_target(url)
+    with _SHARE_CACHE_LOCK:
+        _SHARE_CACHE.update(t=time.time(), val=res, cfg_key=cfg_key)
+    return res
+
+
+def _discover_share_target(url):
     if url:
         u = urllib.parse.urlparse(url)
         if u.scheme in ("http", "https") and u.hostname:
@@ -3562,6 +3636,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def end_headers(self):
+        # 每次响应后主动关闭连接，彻底避免反代/Cloudflare 复用过期 Keep-Alive 连接导致的 520 错误。
+        self.close_connection = True
+        self.send_header("Connection", "close")
+        self._headers_sent = True
+        super().end_headers()
+
     # ---- 小工具 ----
     def client_ip(self):
         ip = self.client_address[0]
@@ -3593,12 +3674,40 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_body(self):
-        n = _safe_int(self.headers.get("Content-Length"))
-        if n <= 0 or n > 65536:
-            return {}
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        max_len = 65536
+        raw = b""
         try:
-            return json.loads(self.rfile.read(n).decode("utf-8"))
-        except ValueError:
+            if "chunked" in te:
+                buf = bytearray()
+                while True:
+                    line = self.rfile.readline(1024)
+                    if not line:
+                        break
+                    size_hex = line.split(b";", 1)[0].strip()
+                    if not size_hex:
+                        break
+                    chunk_len = int(size_hex, 16)
+                    if chunk_len <= 0:
+                        while True:
+                            trailer = self.rfile.readline(1024)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    if len(buf) + chunk_len > max_len:
+                        return {}
+                    chunk = self.rfile.read(chunk_len)
+                    buf.extend(chunk)
+                    self.rfile.readline(1024)
+                raw = bytes(buf)
+            else:
+                n = _safe_int(self.headers.get("Content-Length"))
+                if n <= 0 or n > max_len:
+                    return {}
+                raw = self.rfile.read(n)
+            parsed = json.loads(raw.decode("utf-8", "replace"))
+            return parsed if isinstance(parsed, dict) else {}
+        except (ValueError, OSError):
             return {}
 
     def need_auth(self):
@@ -3609,6 +3718,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 路由 ----
     def do_GET(self):
+        self._headers_sent = False
         reload_config()
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
@@ -3621,6 +3731,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.need_auth():
                 return
             if path == "/api/status":
+                os.makedirs(CFG["data_dir"], exist_ok=True)
                 ak = CFG.get("apkeep_bin") or os.path.join(BASE_DIR, "bin", "apkeep")
                 return self.send_json({
                     "account": account_info(force=q.get("force") == ["1"]),
@@ -3686,10 +3797,18 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 return self.send_file(m.group(1))
             self.send_json({"error": "not found"}, 404)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
             pass
+        except Exception as e:
+            log("GET 请求处理异常", self.path, e)
+            if not self._headers_sent:
+                try:
+                    self.send_json({"error": "服务器内部错误，请稍后重试"}, 500)
+                except Exception:
+                    pass
 
     def do_POST(self):
+        self._headers_sent = False
         reload_config()
         path = urllib.parse.urlparse(self.path).path
         try:
@@ -3706,6 +3825,7 @@ class Handler(BaseHTTPRequestHandler):
                 ext_ver = str(body.get("ext_ver", "") or "").strip()
                 if not app_id.isdigit() or (ext_ver and not ext_ver.isdigit()):
                     return self.send_json({"error": "App ID 不对"}, 400)
+                os.makedirs(CFG["data_dir"], exist_ok=True)
                 if shutil.disk_usage(CFG["data_dir"]).free < 300 * 1024 * 1024:
                     return self.send_json({"error": "VPS 硬盘剩余不到 300MB，先清理一下再下"}, 507)
                 with JOBS_LOCK:
@@ -3727,6 +3847,7 @@ class Handler(BaseHTTPRequestHandler):
                 pinned_ver = bool(body.get("pinned_ver"))
                 if not pkg:
                     return self.send_json({"error": "缺少安卓包名或下载信息（搜索结果已过期请重搜）"}, 400)
+                os.makedirs(CFG["data_dir"], exist_ok=True)
                 if shutil.disk_usage(CFG["data_dir"]).free < 300 * 1024 * 1024:
                     return self.send_json({"error": "VPS 硬盘剩余不到 300MB，先清理一下再下"}, 507)
                 with JOBS_LOCK:
@@ -3782,8 +3903,15 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.rmtree(jdir, ignore_errors=True)
                 return self.send_json({"ok": True})
             self.send_json({"error": "not found"}, 404)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
             pass
+        except Exception as e:
+            log("POST 请求处理异常", self.path, e)
+            if not self._headers_sent:
+                try:
+                    self.send_json({"error": "服务器内部错误，请稍后重试"}, 500)
+                except Exception:
+                    pass
 
     # ---- 具体功能 ----
     def send_index(self):
@@ -3855,39 +3983,43 @@ class Handler(BaseHTTPRequestHandler):
             fpath = j["file"]
             name = j["filename"]
         try:
-            size = os.path.getsize(fpath)
-            if size <= 0:
-                return self.send_json({"error": "文件为空，请重新下载"}, 404)
-            # 支持断点续传：网断了浏览器能接着下。
-            start, end = 0, size - 1
-            rng = self.headers.get("Range", "")
-            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
-            partial = False
-            if m and (m.group(1) or m.group(2)):
-                if m.group(1):
-                    start = int(m.group(1))
-                    if m.group(2):
-                        end = min(int(m.group(2)), size - 1)
-                else:
-                    start = max(0, size - int(m.group(2)))
-                if start > end:
-                    self.send_response(416)
-                    self.send_header("Content-Range", "bytes */%d" % size)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                partial = True
-            ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name) or "app.ipa"
-            self.send_response(206 if partial else 200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Disposition", "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (
-                ascii_name, urllib.parse.quote(name)))
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(end - start + 1))
-            if partial:
-                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
-            self.end_headers()
-            with open(fpath, "rb") as f:
+            try:
+                f = open(fpath, "rb")
+            except OSError:
+                return self.send_json({"error": "文件不在了（可能过了保留时间），重新下载一次"}, 404)
+            with f:
+                size = os.fstat(f.fileno()).st_size
+                if size <= 0:
+                    return self.send_json({"error": "文件为空，请重新下载"}, 404)
+                # 支持断点续传：网断了浏览器能接着下。
+                start, end = 0, size - 1
+                rng = self.headers.get("Range", "")
+                m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+                partial = False
+                if m and (m.group(1) or m.group(2)):
+                    if m.group(1):
+                        start = int(m.group(1))
+                        if m.group(2):
+                            end = min(int(m.group(2)), size - 1)
+                    else:
+                        start = max(0, size - int(m.group(2)))
+                    if start > end:
+                        self.send_response(416)
+                        self.send_header("Content-Range", "bytes */%d" % size)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    partial = True
+                ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name) or "app.ipa"
+                self.send_response(206 if partial else 200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", "attachment; filename=\"%s\"; filename*=UTF-8''%s" % (
+                    ascii_name, urllib.parse.quote(name)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(end - start + 1))
+                if partial:
+                    self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+                self.end_headers()
                 f.seek(start)
                 left = end - start + 1
                 while left > 0:
@@ -3955,12 +4087,18 @@ def main():
         host = "0.0.0.0"
         srv = Server((host, port), Handler)
     CFG["listen_host"] = host
-    signal.signal(signal.SIGTERM, lambda *_: (srv.server_close(), sys.exit(0)))
+    def _on_term(*_):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _on_term)
     log("ipa-web %s 已启动，监听 %s:%s" % (VERSION, CFG["listen_host"], CFG["listen_port"]))
     if CFG["low_memory"] and pick_ipatool_bin(["download"]) != CFG["ipatool_bin"]:
         log("低内存模式：下载与查版本使用轻量引擎 %s，临时目录 %s" % (pick_ipatool_bin(["download"]), TMP_ROOT))
     log("ipatool 自动更新：%s" % ("开（每天检查一次）" if CFG.get("auto_update_ipatool", True) else "关"))
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
 
 
 if __name__ == "__main__":
@@ -4104,17 +4242,53 @@ let hasShare = false;
 let androidResultsMap = {};
 
 async function api(path, opt = {}) {
-  const r = await fetch(path, {
-    method: opt.body ? "POST" : "GET",
-    headers: opt.body ? {"Content-Type": "application/json"} : {},
-    body: opt.body ? JSON.stringify(opt.body) : undefined,
-    credentials: "same-origin",
-  });
-  let j = {};
-  try { j = await r.json(); } catch (e) {}
-  if (r.status === 401) { showLogin(); throw new Error("请先登录"); }
-  if (!r.ok) throw new Error(j.error || ("出错了 " + r.status));
-  return j;
+  const isPost = Boolean(opt.body);
+  const canRetry = !isPost || path === "/api/download" || path === "/api/android/download";
+  const timeoutMs = opt.timeout || 30000;
+  let lastErr = null;
+  for (let attempt = 0; attempt < (canRetry ? 2 : 1); attempt++) {
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    let r;
+    try {
+      r = await fetch(path, {
+        method: isPost ? "POST" : "GET",
+        headers: isPost ? {"Content-Type": "application/json"} : {},
+        body: isPost ? JSON.stringify(opt.body) : undefined,
+        credentials: "same-origin",
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      if (e && e.name === "AbortError") {
+        lastErr = new Error("请求超时，请稍后重试");
+      } else {
+        lastErr = new Error("网络连接失败，请检查 VPS 服务是否在线");
+      }
+      if (attempt === 0 && canRetry) {
+        await new Promise(res => setTimeout(res, 600));
+        continue;
+      }
+      throw lastErr;
+    }
+    if (timer) clearTimeout(timer);
+    let j = {};
+    try { j = await r.json(); } catch (e) {}
+    if (r.status === 401) { showLogin(); throw new Error("请先登录"); }
+    if (!r.ok) {
+      if (canRetry && attempt === 0 && (r.status === 520 || r.status === 502 || r.status === 503 || r.status === 504)) {
+        await new Promise(res => setTimeout(res, 600));
+        continue;
+      }
+      if (j.error) throw new Error(j.error);
+      if (r.status === 520 || r.status === 502 || r.status === 503 || r.status === 504) {
+        throw new Error(`服务器或代理暂时异常（HTTP ${r.status}），请稍后重试或检查 VPS 服务状态`);
+      }
+      throw new Error("出错了 " + r.status);
+    }
+    return j;
+  }
+  throw lastErr || new Error("请求失败");
 }
 
 // ---------------- 登录 ----------------
@@ -4139,9 +4313,10 @@ function showLogin() {
 
 // ---------------- 主页面 ----------------
 let pollTimer = null;
+let pollSeq = 0;
 let statusTimer = null;
 let lastCountry = "";
-const stopPoll = () => { clearTimeout(pollTimer); pollTimer = null; clearInterval(statusTimer); statusTimer = null; };
+const stopPoll = () => { pollSeq++; clearTimeout(pollTimer); pollTimer = null; clearInterval(statusTimer); statusTimer = null; };
 
 function showMain() {
   root.innerHTML = `
@@ -4358,11 +4533,13 @@ function saveFile(id) {
 }
 
 async function pollJobs() {
+  const mySeq = ++pollSeq;
   clearTimeout(pollTimer);
   pollTimer = null;
   let busy = false;
   try {
     const res = await api("/api/jobs");
+    if (mySeq !== pollSeq) return;
     const jobs = res.jobs || [];
     if (typeof res.share === "boolean") hasShare = res.share;
     const box = $("#jobs");
@@ -4387,7 +4564,9 @@ async function pollJobs() {
     for (const k of Object.keys(mine)) if (!ids.has(k)) delete mine[k];
     store.set("ipaweb.mine", mine);
   } catch (e) {}
-  pollTimer = setTimeout(pollJobs, busy ? 1500 : 6000);
+  if (mySeq === pollSeq) {
+    pollTimer = setTimeout(pollJobs, busy ? 1500 : 6000);
+  }
 }
 
 function jobRow(j) {
@@ -4493,7 +4672,7 @@ async function showVersions(id, name) {
   body.innerHTML = `<div class="empty">向 App Store 查询中，可能要十几秒…</div>`;
   verDlg.showModal();
   try {
-    const {versions, latest} = await api("/api/versions?id=" + id);
+    const {versions, latest} = await api("/api/versions?id=" + encodeURIComponent(id), {timeout: 190000});
     if (!versions.length) { body.innerHTML = `<div class="empty">没查到历史版本</div>`; return; }
     body.innerHTML = `<p class="hint" style="margin:8px 0">苹果只给版本编号，点「查版本号」看它是几点几版。</p>` +
       versions.map(v => `
@@ -4504,12 +4683,12 @@ async function showVersions(id, name) {
         </div>`).join("");
     body.querySelectorAll("[data-meta]").forEach(b => b.onclick = async () => {
       b.disabled = true;
-      const out = body.querySelector(`[data-meta-out="${b.dataset.meta}"]`);
-      out.textContent = "查询中…";
+      const out = Array.from(body.querySelectorAll("[data-meta-out]")).find(el => el.dataset.metaOut === b.dataset.meta);
+      if (out) out.textContent = "查询中…";
       try {
-        const m = await api(`/api/version-meta?id=${id}&ver=${b.dataset.meta}`);
-        out.textContent = (m.display ? "v" + m.display : "未知") + (m.date ? " · " + String(m.date).slice(0, 10) : "");
-      } catch (e) { out.textContent = e.message; b.disabled = false; }
+        const m = await api(`/api/version-meta?id=${encodeURIComponent(id)}&ver=${encodeURIComponent(b.dataset.meta)}`, {timeout: 190000});
+        if (out) out.textContent = (m.display ? "v" + m.display : "未知") + (m.date ? " · " + String(m.date).slice(0, 10) : "");
+      } catch (e) { if (out) out.textContent = e.message; b.disabled = false; }
     });
     body.querySelectorAll("[data-vdl]").forEach(b => b.onclick = () => { startDownload(id, b.dataset.vdl, b); });
   } catch (e) {
@@ -4796,6 +4975,9 @@ $(cfg_get https_domain) {
 	encode gzip
 	reverse_proxy 127.0.0.1:$(cfg_get listen_port) {
 		flush_interval -1
+		transport http {
+			keepalive off
+		}
 	}
 }
 EOF
@@ -4856,7 +5038,7 @@ def save():
         c["apple_id"] = ""
         c["home_dir"] = os.path.join(os.path.dirname(path), "home")
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(c, f, ensure_ascii=False, indent=2)
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
@@ -5715,6 +5897,9 @@ apply_update() {
   need_swap && auto_swap
   install_ipatool
   write_app_files
+  if [ -n "$(cfg_get https_domain)" ] && [ -x "$BASE/bin/caddy" ]; then
+    install_caddy
+  fi
   write_run_scripts
   install_self "$SELF"
   acct_migrate
